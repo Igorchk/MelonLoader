@@ -43,7 +43,7 @@ namespace MelonLoader.Il2CppAssemblyGenerator.Packages
 
             var opts = new GeneratorOptions()
             {
-                GameAssemblyPath = Core.GameAssemblyPath,
+                GameAssemblyPath = Core.GeneratorGameAssemblyPath,
                 Source = inputAssemblies,
                 OutputDir = OutputFolder,
                 UnityBaseLibsDir = Core.unitydependencies.Destination,
@@ -53,7 +53,9 @@ namespace MelonLoader.Il2CppAssemblyGenerator.Packages
 #if ARM64
                 // Il2CppInterop's xref scanner only decodes x86 machine code, so on ARM64 builds of
                 // GameAssembly it finds no metadata init call and Pass16 throws. Skipping the xref
-                // cache bypasses that lookup while keeping the rest of Pass16 (GC write barrier detection)
+                // cache bypasses that lookup while keeping the rest of Pass16 (GC write barrier detection,
+                // and the caller graph behind _PDM names). It stays on when generating from the x86_64
+                // slice too, since x86 addresses in the cache would be wrong for the ARM64 game
                 NoXrefCache = true,
 #endif
             };
