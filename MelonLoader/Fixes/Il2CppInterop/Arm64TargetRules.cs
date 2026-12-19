@@ -87,10 +87,17 @@ namespace MelonLoader.Fixes.Il2CppInterop
         // il2cpp_class_from_il2cpp_type -> Class::FromIl2CppType
         internal static Result ClassFromIl2CppType(Code code, ulong export) => ExportForwarderRule(code, export);
 
+        internal const string FieldStaticGetValueExport = "il2cpp_field_static_get_value";
+
         // il2cpp_field_static_get_value -> Field::StaticGetValue -> Field::StaticGetValueInternal, whose call to
-        // Class::GetFieldDefaultValue(field, &type) is the first bl with x1 set to a stack slot just before it
-        internal static Result ClassGetFieldDefaultValue(Code code, ulong export)
+        // Class::GetFieldDefaultValue(field, &type) is the first bl that, within the 3 instructions before it, gets
+        // x1 pointed at a stack slot and x0 set from the register StaticGetValueInternal saved its own x0 (the field)
+        // in. That call may go through a one-instruction thunk, which is followed
+        internal static Result ClassGetFieldDefaultValue(Code code, string exportName, ulong export)
         {
+            if (exportName != FieldStaticGetValueExport)
+                return Result.Fail($"this rule only starts from {FieldStaticGetValueExport}, not {exportName}");
+
             var path = new StringBuilder($"export 0x{export:X}");
             ulong function = export;
             for (int hop = 0; hop < MaxThunkHops && TryGetForwarderTarget(code, function, out ulong next, out _); hop++)
@@ -103,22 +110,43 @@ namespace MelonLoader.Fixes.Il2CppInterop
             if (size < 0)
                 return Result.Fail($"{path}: 0x{function:X} is not a function start");
 
+            // Where each register first got a copy of the function's incoming x0, from `mov xN, x0`
+            var fieldCopies = new ulong?[32];
             for (ulong pc = function; pc < function + (ulong)size; pc += InstructionSize)
             {
-                if (code.Classify(pc, out ulong target) != Kind.Call)
+                uint instruction = code.Read(pc);
+                if (IsMovRegister64(instruction, out uint rd, out uint rm) && rm == 0 && rd != 0)
+                    fieldCopies[rd] ??= pc;
+
+                if (Arm64JumpTargets.Classify(instruction, pc, out ulong target) != Kind.Call)
                     continue;
 
+                ulong addX1 = 0, movX0 = 0;
+                uint fieldRegister = 0;
                 for (int back = 1; back <= MaxAddX1Distance; back++)
                 {
                     ulong previous = pc - (ulong)(back * InstructionSize);
                     if (previous < function)
                         break;
-                    if (IsAddImmediate64(code.Read(previous), rd: 1, rn: 31))
-                        return Validate(code, target, $"{path} -> bl 0x{target:X} at 0x{pc:X} after add x1, sp at 0x{previous:X}");
+                    uint previousInstruction = code.Read(previous);
+                    if (addX1 == 0 && IsAddImmediate64(previousInstruction, rd: 1, rn: 31))
+                        addX1 = previous;
+                    if (movX0 == 0 && IsMovRegister64(previousInstruction, out uint movRd, out uint movRm) && movRd == 0 && fieldCopies[movRm] < previous)
+                    {
+                        movX0 = previous;
+                        fieldRegister = movRm;
+                    }
                 }
+
+                if (addX1 == 0 || movX0 == 0)
+                    continue;
+
+                ulong final = FollowThunks(code, target, out int hops);
+                return Validate(code, final,
+                    $"{path} -> bl 0x{target:X} at 0x{pc:X} after add x1, sp at 0x{addX1:X} and mov x0, x{fieldRegister} at 0x{movX0:X} -> FollowThunks ({hops} hops) 0x{final:X}");
             }
 
-            return Result.Fail($"{path}: no bl preceded within {MaxAddX1Distance} instructions by add x1, sp, #imm in 0x{function:X} ({size} bytes)");
+            return Result.Fail($"{path}: no bl preceded within {MaxAddX1Distance} instructions by both add x1, sp, #imm and mov x0 from a saved copy of x0 in 0x{function:X} ({size} bytes)");
         }
 
         // il2cpp_object_get_virtual_method -> GetVirtualMethod, whose tail call goes to GetGenericVirtualMethod. That
@@ -270,6 +298,14 @@ namespace MelonLoader.Fixes.Il2CppInterop
         // ADD (immediate), 64-bit: 1 0 0 100010 sh imm12 Rn Rd
         private static bool IsAddImmediate64(uint instruction, uint rd, uint rn)
             => (instruction & 0xFF8003FF) == (0x91000000 | (rn << 5) | rd);
+
+        // MOV (register), 64-bit, an alias of ORR Xd, XZR, Xm with no shift
+        private static bool IsMovRegister64(uint instruction, out uint rd, out uint rm)
+        {
+            rd = instruction & 0x1F;
+            rm = (instruction >> 16) & 0x1F;
+            return (instruction & 0xFFE0FFE0) == 0xAA0003E0;
+        }
 
         // STP (signed offset), 64-bit: 10 101 0 010 0 imm7 Rt2 Rn Rt
         private static bool IsStpSignedOffset64(uint instruction, uint rt, uint rt2, uint rn)

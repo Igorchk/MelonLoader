@@ -32,13 +32,13 @@ namespace MelonLoader.Fixes.Il2CppInterop
             [HooksNamespace + "Class_FromName_Hook"] = "__ZN6il2cpp2vm5Class8FromNameEPK11Il2CppImagePKcS6_",
         };
 
-        // Hook type -> (target name for messages, export the rule starts from, rule)
-        private static readonly Dictionary<string, (string Target, string Export, Func<Arm64TargetRules.Code, ulong, Arm64TargetRules.Result> Rule)> HookRules = new()
+        // Hook type -> (target name for messages, export the rule starts from, rule taking the export's name and address)
+        private static readonly Dictionary<string, (string Target, string Export, Func<Arm64TargetRules.Code, string, ulong, Arm64TargetRules.Result> Rule)> HookRules = new()
         {
-            [HooksNamespace + "GenericMethod_GetMethod_Unity6_Hook"] = ("GenericMethod::GetMethod", "il2cpp_object_get_virtual_method", Arm64TargetRules.GenericMethodGetMethodUnity6),
-            [HooksNamespace + "Class_GetFieldDefaultValue_Hook"] = ("Class::GetFieldDefaultValue", "il2cpp_field_static_get_value", Arm64TargetRules.ClassGetFieldDefaultValue),
-            [HooksNamespace + "Class_FromIl2CppType_Hook"] = ("Class::FromIl2CppType", "il2cpp_class_from_il2cpp_type", Arm64TargetRules.ClassFromIl2CppType),
-            [HooksNamespace + "Class_FromName_Hook"] = ("Class::FromName", "il2cpp_class_from_name", Arm64TargetRules.ClassFromName),
+            [HooksNamespace + "GenericMethod_GetMethod_Unity6_Hook"] = ("GenericMethod::GetMethod", "il2cpp_object_get_virtual_method", (code, _, export) => Arm64TargetRules.GenericMethodGetMethodUnity6(code, export)),
+            [HooksNamespace + "Class_GetFieldDefaultValue_Hook"] = ("Class::GetFieldDefaultValue", Arm64TargetRules.FieldStaticGetValueExport, Arm64TargetRules.ClassGetFieldDefaultValue),
+            [HooksNamespace + "Class_FromIl2CppType_Hook"] = ("Class::FromIl2CppType", "il2cpp_class_from_il2cpp_type", (code, _, export) => Arm64TargetRules.ClassFromIl2CppType(code, export)),
+            [HooksNamespace + "Class_FromName_Hook"] = ("Class::FromName", "il2cpp_class_from_name", (code, _, export) => Arm64TargetRules.ClassFromName(code, export)),
         };
 
         private static Dictionary<string, IntPtr> _resolved;
@@ -134,7 +134,7 @@ namespace MelonLoader.Fixes.Il2CppInterop
                 throw new Exception($"Can't find {targetName} on ARM64: export {export} isn't in GameAssembly's symbol table");
 
             var code = new Arm64TargetRules.Code(address => *(byte*)((long)address + slide), GameAssemblySymbols.FunctionStarts);
-            Arm64TargetRules.Result result = rule(code, exportAddress);
+            Arm64TargetRules.Result result = rule(code, export, exportAddress);
             if (!result.Succeeded)
                 throw new Exception($"Can't find {targetName} on ARM64: {result.Failure}");
 
