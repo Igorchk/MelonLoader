@@ -20,6 +20,7 @@ namespace MelonLoader.NativeUtils.MachOParser
         private static long? _slide;
         private static bool _slideFailed;
         private static ulong[] _codeBoundaries;
+        private static ulong[] _functionStarts;
 
         // Returns the loaded address of each mangled name that exists in GameAssembly's symbol table
         internal static Dictionary<string, IntPtr> Resolve(ICollection<string> symbols)
@@ -120,6 +121,11 @@ namespace MelonLoader.NativeUtils.MachOParser
             return (long)(boundaries[index] - fileAddress);
         }
 
+        // GameAssembly's LC_FUNCTION_STARTS entries as file addresses, read once. Throws if they can't be read, since
+        // the callers can't do anything safe without them
+        internal static ulong[] FunctionStarts
+            => _functionStarts ??= MachOSymbolTable.GetFunctionStarts(MelonEnvironment.Il2CppGameAssemblyPath);
+
         // Read once. Every native hook asks for these, so a failure to read them is logged once and leaves the table
         // empty, which makes every lookup "unknown" instead of throwing out of each hook attach
         private static ulong[] CodeBoundaries
@@ -142,7 +148,7 @@ namespace MelonLoader.NativeUtils.MachOParser
             }
         }
 
-        private static bool TryGetSlide(out long slide)
+        internal static bool TryGetSlide(out long slide)
         {
             if (_slide.HasValue)
             {

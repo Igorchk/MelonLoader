@@ -104,21 +104,20 @@ namespace MelonLoader.NativeUtils.MachOParser
             return boundaries.ToArray();
         }
 
-        // LC_FUNCTION_STARTS is a ULEB128 list of deltas, the first one from __TEXT's vmaddr, so its addresses are
-        // file (unslid) addresses like nlist values. Only starts inside a code section are kept
-        private static unsafe void AddFunctionStarts(MachOImage image, List<(byte Ordinal, ulong Start, ulong End)> codeSections, List<ulong> boundaries)
+        // Returns the sorted LC_FUNCTION_STARTS entries, as file (unslid) addresses
+        internal static unsafe ulong[] GetFunctionStarts(string imagePath)
         {
-            byte* command = FindLoadCommand(image.Header, image.CommandsEnd, LC_FUNCTION_STARTS, LinkeditDataCommandSize);
-            if (command == null || !TryFindTextVmAddr(image, out ulong textVmAddr))
-                return;
-
-            uint dataOffset = *(uint*)(command + 8);
-            uint dataSize = *(uint*)(command + 12);
-            if (!FitsWithin(dataOffset, dataSize, image.Length))
-                return;
-
             var starts = new List<ulong>();
-            DecodeFunctionStarts(new ReadOnlySpan<byte>(image.Header + dataOffset, (int)dataSize), textVmAddr, starts);
+            ReadImage(imagePath, image => ReadFunctionStarts(image, starts));
+            starts.Sort();
+            return starts.ToArray();
+        }
+
+        // Only starts inside a code section are kept
+        private static void AddFunctionStarts(MachOImage image, List<(byte Ordinal, ulong Start, ulong End)> codeSections, List<ulong> boundaries)
+        {
+            var starts = new List<ulong>();
+            ReadFunctionStarts(image, starts);
             foreach (ulong start in starts)
             {
                 foreach (var (_, sectionStart, sectionEnd) in codeSections)
@@ -130,6 +129,22 @@ namespace MelonLoader.NativeUtils.MachOParser
                     }
                 }
             }
+        }
+
+        // LC_FUNCTION_STARTS is a ULEB128 list of deltas, the first one from __TEXT's vmaddr, so its addresses are
+        // file (unslid) addresses like nlist values
+        private static unsafe void ReadFunctionStarts(MachOImage image, List<ulong> starts)
+        {
+            byte* command = FindLoadCommand(image.Header, image.CommandsEnd, LC_FUNCTION_STARTS, LinkeditDataCommandSize);
+            if (command == null || !TryFindTextVmAddr(image, out ulong textVmAddr))
+                return;
+
+            uint dataOffset = *(uint*)(command + 8);
+            uint dataSize = *(uint*)(command + 12);
+            if (!FitsWithin(dataOffset, dataSize, image.Length))
+                return;
+
+            DecodeFunctionStarts(new ReadOnlySpan<byte>(image.Header + dataOffset, (int)dataSize), textVmAddr, starts);
         }
 
         // Decodes LC_FUNCTION_STARTS data: ULEB128 deltas, the first from baseAddress, ended by a zero delta. A

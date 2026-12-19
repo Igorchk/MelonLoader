@@ -14,7 +14,7 @@ namespace MelonLoader.Fixes.Il2CppInterop
         internal const int MaxScanBytes = 1000;
         private const int InstructionSize = 4;
 
-        private enum Kind
+        internal enum Kind
         {
             Next,
             Call,
@@ -72,7 +72,7 @@ namespace MelonLoader.Fixes.Il2CppInterop
                 | ((uint)readByte(address + 3) << 24);
         }
 
-        private static Kind Classify(uint instruction, ulong address, out ulong target)
+        internal static Kind Classify(uint instruction, ulong address, out ulong target)
         {
             target = 0;
 

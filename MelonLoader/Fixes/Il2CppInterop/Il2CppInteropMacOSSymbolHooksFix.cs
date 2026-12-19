@@ -8,12 +8,15 @@ using System.Runtime.InteropServices;
 using HarmonyLib;
 using Il2CppInterop.Runtime.Injection;
 using MelonLoader.NativeUtils.MachOParser;
+using MelonLoader.Utils;
 
 namespace MelonLoader.Fixes.Il2CppInterop
 {
     // Il2CppInterop finds the native functions it hooks for class injection by following jumps with its
     // x86-only xref scanner, which finds nothing in ARM64 code. GameAssembly on macOS keeps its local
-    // symbol table, so we resolve those functions by their mangled names instead
+    // symbol table, so we resolve those functions by their mangled names instead. A stripped GameAssembly
+    // has no such symbols, so each target then comes from its ARM64 rule in Arm64TargetRules, and a rule that
+    // doesn't match throws rather than letting Il2CppInterop hook whatever its x86 walk lands on
     internal static class Il2CppInteropMacOSSymbolHooksFix
     {
         private const string HooksNamespace = "Il2CppInterop.Runtime.Injection.Hooks.";
@@ -27,6 +30,15 @@ namespace MelonLoader.Fixes.Il2CppInterop
             [HooksNamespace + "Class_GetFieldDefaultValue_Hook"] = "__ZN6il2cpp2vm5Class20GetFieldDefaultValueEPK9FieldInfoPPK10Il2CppType",
             [HooksNamespace + "Class_FromIl2CppType_Hook"] = "__ZN6il2cpp2vm5Class14FromIl2CppTypeEPK10Il2CppTypeb",
             [HooksNamespace + "Class_FromName_Hook"] = "__ZN6il2cpp2vm5Class8FromNameEPK11Il2CppImagePKcS6_",
+        };
+
+        // Hook type -> (target name for messages, export the rule starts from, rule)
+        private static readonly Dictionary<string, (string Target, string Export, Func<Arm64TargetRules.Code, ulong, Arm64TargetRules.Result> Rule)> HookRules = new()
+        {
+            [HooksNamespace + "GenericMethod_GetMethod_Unity6_Hook"] = ("GenericMethod::GetMethod", "il2cpp_object_get_virtual_method", Arm64TargetRules.GenericMethodGetMethodUnity6),
+            [HooksNamespace + "Class_GetFieldDefaultValue_Hook"] = ("Class::GetFieldDefaultValue", "il2cpp_field_static_get_value", Arm64TargetRules.ClassGetFieldDefaultValue),
+            [HooksNamespace + "Class_FromIl2CppType_Hook"] = ("Class::FromIl2CppType", "il2cpp_class_from_il2cpp_type", Arm64TargetRules.ClassFromIl2CppType),
+            [HooksNamespace + "Class_FromName_Hook"] = ("Class::FromName", "il2cpp_class_from_name", Arm64TargetRules.ClassFromName),
         };
 
         private static Dictionary<string, IntPtr> _resolved;
@@ -90,18 +102,45 @@ namespace MelonLoader.Fixes.Il2CppInterop
             MelonDebug.Msg($"Using Class::Init from GameAssembly symbols: 0x{classInit:X}");
         }
 
+        // Replaces the whole FindTargetMethod, so Il2CppInterop's x86 signature scans and walks inside it never run
         private static bool FindTargetMethod_Prefix(object __instance, ref IntPtr __result)
         {
-            if (!HookSymbols.TryGetValue(__instance.GetType().FullName, out string symbol))
+            string hookTypeName = __instance.GetType().FullName;
+            if (!HookSymbols.TryGetValue(hookTypeName, out string symbol))
                 return true;
 
             IntPtr target = Resolve(symbol);
-            if (target == IntPtr.Zero)
-                return true; // fall back to Il2CppInterop's own lookup
+            if (target != IntPtr.Zero)
+            {
+                MelonDebug.Msg($"Using {__instance.GetType().Name} target from GameAssembly symbols: 0x{target:X}");
+                __result = target;
+                return false;
+            }
 
-            MelonDebug.Msg($"Using {__instance.GetType().Name} target from GameAssembly symbols: 0x{target:X}");
-            __result = target;
+            __result = ResolveByArm64Rule(hookTypeName);
             return false;
+        }
+
+        // Throws when the rule can't find a safe target, so class injection setup fails with a readable error
+        // instead of detouring the wrong function
+        private static unsafe IntPtr ResolveByArm64Rule(string hookTypeName)
+        {
+            var (targetName, export, rule) = HookRules[hookTypeName];
+
+            if (!GameAssemblySymbols.TryGetSlide(out long slide))
+                throw new Exception($"Can't find {targetName} on ARM64: GameAssembly's slide is unknown");
+
+            if (!MachOSymbolTable.FindSymbols(MelonEnvironment.Il2CppGameAssemblyPath, new[] { "_" + export }).TryGetValue("_" + export, out ulong exportAddress))
+                throw new Exception($"Can't find {targetName} on ARM64: export {export} isn't in GameAssembly's symbol table");
+
+            var code = new Arm64TargetRules.Code(address => *(byte*)((long)address + slide), GameAssemblySymbols.FunctionStarts);
+            Arm64TargetRules.Result result = rule(code, exportAddress);
+            if (!result.Succeeded)
+                throw new Exception($"Can't find {targetName} on ARM64: {result.Failure}");
+
+            IntPtr slid = (IntPtr)((long)result.Address + slide);
+            MelonLogger.Msg($"{targetName}: 0x{result.Address:X} (loaded at 0x{slid:X}) from the ARM64 rule: {result.Rule}");
+            return slid;
         }
 
         private static IntPtr Resolve(string symbol)
@@ -130,7 +169,7 @@ namespace MelonLoader.Fixes.Il2CppInterop
                 {
                     if (!addresses.TryGetValue(symbol, out IntPtr address))
                     {
-                        MelonLogger.Warning($"{symbol} not found in GameAssembly's symbol table, falling back to Il2CppInterop's lookup");
+                        MelonLogger.Warning($"{symbol} not found in GameAssembly's symbol table, falling back to its ARM64 rule");
                         continue;
                     }
 
