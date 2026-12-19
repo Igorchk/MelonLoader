@@ -18,6 +18,7 @@ namespace MelonLoader.NativeUtils.MachOParser
         private const uint FAT_MAGIC = 0xCAFEBABE;
         private const uint LC_SYMTAB = 0x2;
         private const uint LC_SEGMENT_64 = 0x19;
+        private const uint LC_FUNCTION_STARTS = 0x26;
         private const int CPU_TYPE_ARM64 = 0x0100000C;
         private const int CPU_TYPE_X86_64 = 0x01000007;
         private const byte N_STAB = 0xE0;
@@ -29,6 +30,7 @@ namespace MelonLoader.NativeUtils.MachOParser
         private const int SymtabCommandSize = 24;
         private const int SegmentCommand64Size = 72;
         private const int Section64Size = 80;
+        private const int LinkeditDataCommandSize = 16;
         private const int Nlist64Size = 16;
         private const int FatHeaderSize = 8;
         private const int FatArchSize = 20;
@@ -66,8 +68,10 @@ namespace MelonLoader.NativeUtils.MachOParser
         }
 
         // Returns the sorted start addresses of every symbol in __TEXT's code sections, plus each section's start
-        // and end, so the distance from any code address to the next function boundary can be measured. Unity 6
-        // places IL2CPP's generated game code in its own __TEXT,il2cpp section, separate from the runtime's __text.
+        // and end, plus every LC_FUNCTION_STARTS entry, so the distance from any code address to the next function
+        // boundary can be measured. Unity 6 places IL2CPP's generated game code in its own __TEXT,il2cpp section,
+        // separate from the runtime's __text. A stripped GameAssembly has no symbols there, so without the function
+        // starts a game method would appear to run to the end of its section.
         internal static unsafe ulong[] GetCodeBoundaries(string imagePath)
         {
             var boundaries = new List<ulong>();
@@ -92,10 +96,85 @@ namespace MelonLoader.NativeUtils.MachOParser
                     if (IsDefinedInSection(nlist) && codeOrdinals[nlist[5]])
                         boundaries.Add(*(ulong*)(nlist + 8));
                 }
+
+                AddFunctionStarts(image, codeSections, boundaries);
             });
 
             boundaries.Sort();
             return boundaries.ToArray();
+        }
+
+        // LC_FUNCTION_STARTS is a ULEB128 list of deltas, the first one from __TEXT's vmaddr, so its addresses are
+        // file (unslid) addresses like nlist values. Only starts inside a code section are kept
+        private static unsafe void AddFunctionStarts(MachOImage image, List<(byte Ordinal, ulong Start, ulong End)> codeSections, List<ulong> boundaries)
+        {
+            byte* command = FindLoadCommand(image.Header, image.CommandsEnd, LC_FUNCTION_STARTS, LinkeditDataCommandSize);
+            if (command == null || !TryFindTextVmAddr(image, out ulong textVmAddr))
+                return;
+
+            uint dataOffset = *(uint*)(command + 8);
+            uint dataSize = *(uint*)(command + 12);
+            if (!FitsWithin(dataOffset, dataSize, image.Length))
+                return;
+
+            var starts = new List<ulong>();
+            DecodeFunctionStarts(new ReadOnlySpan<byte>(image.Header + dataOffset, (int)dataSize), textVmAddr, starts);
+            foreach (ulong start in starts)
+            {
+                foreach (var (_, sectionStart, sectionEnd) in codeSections)
+                {
+                    if (start >= sectionStart && start < sectionEnd)
+                    {
+                        boundaries.Add(start);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Decodes LC_FUNCTION_STARTS data: ULEB128 deltas, the first from baseAddress, ended by a zero delta. A
+        // truncated or over-long ULEB128 ends the list
+        internal static void DecodeFunctionStarts(ReadOnlySpan<byte> data, ulong baseAddress, List<ulong> starts)
+        {
+            ulong address = baseAddress;
+            int position = 0;
+            while (position < data.Length)
+            {
+                ulong delta = 0;
+                int shift = 0;
+                byte current;
+                do
+                {
+                    if (position >= data.Length || shift > 63)
+                        return;
+                    current = data[position++];
+                    delta |= (ulong)(current & 0x7F) << shift;
+                    shift += 7;
+                } while ((current & 0x80) != 0);
+
+                if (delta == 0)
+                    return;
+
+                address += delta;
+                starts.Add(address);
+            }
+        }
+
+        private static unsafe bool TryFindTextVmAddr(MachOImage image, out ulong vmAddr)
+        {
+            vmAddr = 0;
+            uint ncmds = *(uint*)(image.Header + 16);
+            byte* cmd = image.Header + MachHeader64Size;
+            for (uint i = 0; i < ncmds && TryGetCommandSize(cmd, image.CommandsEnd, out uint cmdSize); i++)
+            {
+                if (*(uint*)cmd == LC_SEGMENT_64 && cmdSize >= SegmentCommand64Size && FixedName(cmd + 8) == "__TEXT")
+                {
+                    vmAddr = *(ulong*)(cmd + 24);
+                    return true;
+                }
+                cmd += cmdSize;
+            }
+            return false;
         }
 
         // Returns the name of a symbol defined at exactly this address, or null. Scans the whole table, so it's
@@ -129,15 +208,17 @@ namespace MelonLoader.NativeUtils.MachOParser
         private readonly unsafe struct MachOImage
         {
             public readonly byte* Header;
+            public readonly ulong Length;
             public readonly byte* CommandsEnd;
             public readonly byte* Symbols;
             public readonly uint SymbolCount;
             private readonly byte* _strings;
             private readonly uint _stringsSize;
 
-            public MachOImage(byte* header, byte* commandsEnd, byte* symbols, uint symbolCount, byte* strings, uint stringsSize)
+            public MachOImage(byte* header, ulong length, byte* commandsEnd, byte* symbols, uint symbolCount, byte* strings, uint stringsSize)
             {
                 Header = header;
+                Length = length;
                 CommandsEnd = commandsEnd;
                 Symbols = symbols;
                 SymbolCount = symbolCount;
@@ -206,7 +287,7 @@ namespace MelonLoader.NativeUtils.MachOParser
             if (!FitsWithin(symbolsOffset, (ulong)symbolCount * Nlist64Size, length) || !FitsWithin(stringsOffset, stringsSize, length))
                 return false;
 
-            image = new MachOImage(header, commandsEnd, header + symbolsOffset, symbolCount, header + stringsOffset, stringsSize);
+            image = new MachOImage(header, length, commandsEnd, header + symbolsOffset, symbolCount, header + stringsOffset, stringsSize);
             return true;
         }
 
