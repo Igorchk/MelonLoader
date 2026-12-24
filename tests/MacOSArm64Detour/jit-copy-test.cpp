@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 extern "C" int MLMacOSJitCopy(void*, const void*, size_t);
 
@@ -30,6 +32,24 @@ static void* write_concurrently(void* rawContext)
             *context->failure = 1;
             pthread_mutex_unlock(context->failureMutex);
         }
+    }
+    return nullptr;
+}
+
+struct RaceContext {
+    uint8_t* page;
+    volatile bool stop;
+    volatile int wrongResults;
+};
+
+// Calls the function at the start of a JIT page until told to stop
+static void* execute_concurrently(void* rawContext)
+{
+    auto context = (RaceContext*)rawContext;
+    using Fn = int(*)();
+    auto fn = (Fn)context->page;
+    while (!context->stop) {
+        if (fn() != 7) context->wrongResults = context->wrongResults + 1;
     }
     return nullptr;
 }
@@ -120,17 +140,47 @@ int main()
     check(jit != MAP_FAILED, "allocate MAP_JIT page");
     check(MLMacOSJitCopy(jit, before, sizeof(before)) == 1 && ((Fn)jit)() == 7,
         "patch and execute MAP_JIT code");
+    check(protection(jit) == VM_PROT_ALL, "keep MAP_JIT protection RWX");
     if (pthread_jit_write_protect_supported_np()) {
+        // Managed callers arrive in execute mode, and the copy leaves the thread there even if it was writing
         pthread_jit_write_protect_np(0);
         check(MLMacOSJitCopy(jit, after, sizeof(after)) == 1,
             "patch inside caller-owned JIT write scope");
-        ((volatile uint32_t*)jit)[0] = after[0];
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(jit, sizeof(after));
-        check(((Fn)jit)() == 9, "preserve caller's incoming JIT write-enabled state");
+        check(((Fn)jit)() == 9, "leave the calling thread in JIT execute mode");
     }
     check(MLMacOSJitCopy(jit, before, sizeof(before)) == 1 && ((Fn)jit)() == 7,
         "repatch MAP_JIT code after caller scope");
     munmap(jit, page);
+
+    // One thread keeps running code at the start of a JIT page while this one patches bytes later on the same
+    // page. In a child process, so that a fault in the executing thread is reported rather than ending the run
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        auto racePage = (uint8_t*)mmap(nullptr, page, PROT_READ | PROT_WRITE | PROT_EXEC,
+            MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+        if (racePage == MAP_FAILED || MLMacOSJitCopy(racePage, before, sizeof(before)) != 1) _exit(2);
+        RaceContext race = {racePage, false, 0};
+        pthread_t executor;
+        if (pthread_create(&executor, nullptr, execute_concurrently, &race) != 0) _exit(3);
+        uint8_t nearby[16];
+        int copyFailures = 0;
+        for (int iteration = 0; iteration < 20000; ++iteration) {
+            memset(nearby, iteration & 0xff, sizeof(nearby));
+            if (MLMacOSJitCopy(racePage + page / 2, nearby, sizeof(nearby)) != 1) ++copyFailures;
+        }
+        race.stop = true;
+        pthread_join(executor, nullptr);
+        _exit(copyFailures == 0 && race.wrongResults == 0 ? 0 : 4);
+    }
+    check(child > 0, "fork JIT race child");
+    int status = 0;
+    check(waitpid(child, &status, 0) == child, "wait for JIT race child");
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "JIT race child killed by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
+    else
+        printf("JIT race child exit status %d\n", WEXITSTATUS(status));
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "patch a JIT page while another thread executes code on it");
     puts("ALL ARM64 DETOUR COPY CHECKS PASSED");
 }
