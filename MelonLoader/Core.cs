@@ -149,6 +149,7 @@ namespace MelonLoader
 
 #if OSX
             Fixes.Dotnet.NativeLibraryFix.Install();
+            Fixes.Dotnet.GameAssemblyDllImportFix.Install();
 #endif
 
             Fixes.Il2CppInterop.Il2CppInteropFixes.Install();
@@ -157,6 +158,7 @@ namespace MelonLoader
             Fixes.Il2CppInterop.Il2CppInteropGetFieldDefaultValueFix.Install();
 #if OSX && ARM64
             Fixes.Il2CppInterop.Il2CppInteropMacOSSymbolHooksFix.Install();
+            Fixes.Il2CppInterop.Il2CppInteropArm64JumpTargetsFix.Install();
 #endif
             Fixes.Il2CppInterop.Il2CppICallInjector.Install();
 

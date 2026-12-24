@@ -136,6 +136,24 @@ int MLMacOSJitCopy(void* dst, const void* src, size_t len)
         ranges[rangeCount++] = {firstPage, lastPage - firstPage + page, info.protection, false};
         cursor = stop;
     }
+    // Apple Silicon refuses RWX to every mapping except MAP_JIT, so a range whose regions all report RWX is
+    // JIT memory, such as the code CoreCLR emits. There the thread's JIT write switch decides between writing
+    // and executing for this thread alone. Changing the page protection instead would take execute away from
+    // every thread running code on those pages, and they would fault.
+    bool jitOnly = pthread_jit_write_protect_supported_np() != 0;
+    for (size_t i = 0; jitOnly && i < rangeCount; ++i)
+        jitOnly = (ranges[i].protection & VM_PROT_ALL) == VM_PROT_ALL;
+    if (jitOnly) {
+        free(ranges);
+        pthread_jit_write_protect_np(0);
+        memmove(dst, src, len);
+        // A thread with JIT write enabled can't execute JIT code, and managed callers reach this function from
+        // JIT code, so they arrive in execute mode and switching write protection back on restores their state
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(dst, len);
+        return 1;
+    }
+
     bool ready = true;
     for (size_t i = 0; i < rangeCount; ++i) {
         Range& range = ranges[i];

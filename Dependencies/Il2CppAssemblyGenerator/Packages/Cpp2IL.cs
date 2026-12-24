@@ -1,6 +1,7 @@
 ﻿using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using MelonLoader.Utils;
 using Semver;
 
 namespace MelonLoader.Il2CppAssemblyGenerator.Packages
@@ -85,15 +86,7 @@ namespace MelonLoader.Il2CppAssemblyGenerator.Packages
             => Execute([
                 MelonDebug.IsEnabled() ? "--verbose" : string.Empty,
 
-                "--game-path",
-#if OSX
-                "\"" + MelonUtils.GetPathAncestor(Core.GameAssemblyPath, 3) + "\"",
-#else
-                "\"" + Path.GetDirectoryName(Core.GameAssemblyPath) + "\"",
-#endif
-
-                "--exe-name",
-                "\"" + Process.GetCurrentProcess().ProcessName + "\"",
+                ..GameArguments(),
 
                 "--output-as",
                 "dummydll",
@@ -109,5 +102,36 @@ namespace MelonLoader.Il2CppAssemblyGenerator.Packages
             ], false, new Dictionary<string, string>() {
                 {"NO_COLOR", "1"},
             });
+
+        private static string[] GameArguments()
+        {
+#if OSX && ARM64
+            // Generating from the x86_64 slice, which isn't in the app bundle: Cpp2IL's force options take the binary,
+            // metadata and Unity version directly instead of finding them from the game folder
+            if (Core.GeneratorGameAssemblyPath != Core.GameAssemblyPath)
+                return [
+                    "--force-binary-path",
+                    "\"" + Core.GeneratorGameAssemblyPath + "\"",
+
+                    "--force-metadata-path",
+                    "\"" + Path.Combine(MelonEnvironment.Il2CppDataDirectory, "Metadata", "global-metadata.dat") + "\"",
+
+                    "--force-unity-version",
+                    InternalUtils.UnityInformationHandler.EngineVersion.ToString(),
+                ];
+#endif
+
+            return [
+                "--game-path",
+#if OSX
+                "\"" + MelonUtils.GetPathAncestor(Core.GameAssemblyPath, 3) + "\"",
+#else
+                "\"" + Path.GetDirectoryName(Core.GameAssemblyPath) + "\"",
+#endif
+
+                "--exe-name",
+                "\"" + Process.GetCurrentProcess().ProcessName + "\"",
+            ];
+        }
     }
 }

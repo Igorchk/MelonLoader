@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System;
+using System.IO;
 using System.Net.Http;
 using MelonLoader.Il2CppAssemblyGenerator.Packages;
 using MelonLoader.Il2CppAssemblyGenerator.Packages.Models;
@@ -11,6 +12,9 @@ namespace MelonLoader.Il2CppAssemblyGenerator
     {
         internal static string BasePath = null;
         internal static string GameAssemblyPath = null;
+        // The GameAssembly binary Cpp2IL and Il2CppInterop read. Differs from GameAssemblyPath on macOS ARM64, where it
+        // is the x86_64 slice (see MacOSX86Slice)
+        internal static string GeneratorGameAssemblyPath = null;
         internal static string ManagedPath = null;
 
         internal static HttpClient webClient = null;
@@ -62,6 +66,10 @@ namespace MelonLoader.Il2CppAssemblyGenerator
             deobfuscationRegex = new DeobfuscationRegex();
 
             Logger.Msg($"Using GameAssembly: {(string.IsNullOrEmpty(GameAssemblyPath) ? "null" : GameAssemblyPath)}");
+            GeneratorGameAssemblyPath = GameAssemblyPath;
+#if OSX && ARM64
+            GeneratorGameAssemblyPath = FindX86Slice() ?? GameAssemblyPath;
+#endif
             Logger.Msg($"Using Cpp2IL Version: {(string.IsNullOrEmpty(cpp2il.Version) ? "null" : cpp2il.Version)}");
             Logger.Msg($"Using Il2CppInterop Version = {(string.IsNullOrEmpty(il2cppinterop.Version) ? "null" : il2cppinterop.Version)}");
             Logger.Msg($"Using Unity Dependencies Version = {(string.IsNullOrEmpty(unitydependencies.Version) ? "null" : unitydependencies.Version)}");
@@ -79,7 +87,12 @@ namespace MelonLoader.Il2CppAssemblyGenerator
             string CurrentGameAssemblyHash;
             Logger.Msg("Checking GameAssembly...");
             MelonDebug.Msg($"Last GameAssembly Hash: {Config.Values.GameAssemblyHash}");
-            MelonDebug.Msg($"Current GameAssembly Hash: {CurrentGameAssemblyHash = MelonUtils.ComputeSimpleSHA512Hash(GameAssemblyPath)}");
+            CurrentGameAssemblyHash = MelonUtils.ComputeSimpleSHA512Hash(GameAssemblyPath);
+            // Generating from a different binary than the game's must regenerate once, and a game update must still
+            // regenerate, so the stored hash covers both files when they differ
+            if (GeneratorGameAssemblyPath != GameAssemblyPath)
+                CurrentGameAssemblyHash = $"x86_64:{MelonUtils.ComputeSimpleSHA512Hash(GeneratorGameAssemblyPath)}:{CurrentGameAssemblyHash}";
+            MelonDebug.Msg($"Current GameAssembly Hash: {CurrentGameAssemblyHash}");
 
             if (string.IsNullOrEmpty(Config.Values.GameAssemblyHash)
                 || !Config.Values.GameAssemblyHash.Equals(CurrentGameAssemblyHash))
@@ -124,6 +137,42 @@ namespace MelonLoader.Il2CppAssemblyGenerator
 
             return 0;
         }
+
+#if OSX && ARM64
+        // The x86_64 slice to generate from: MacOSX86Slice.FileName in the generator's folder if it exists, otherwise
+        // extracted there from the game's GameAssembly if that is still universal. Null (generate from the ARM64 file,
+        // with _PDM names) when neither works
+        private static string FindX86Slice()
+        {
+            string slicePath = Path.Combine(BasePath, MacOSX86Slice.FileName);
+            try
+            {
+                if (File.Exists(slicePath))
+                {
+                    if (MacOSX86Slice.IsThinX86_64(slicePath))
+                    {
+                        Logger.Msg($"Generating from the x86_64 slice at {slicePath}");
+                        return slicePath;
+                    }
+                    Logger.Warning($"{slicePath} isn't a thin x86_64 Mach-O, ignoring it");
+                }
+
+                if (MacOSX86Slice.TryExtractX86_64Slice(GameAssemblyPath, slicePath, out string reason))
+                {
+                    Logger.Msg($"Extracted the x86_64 slice of {GameAssemblyPath} to {slicePath}, generating from it");
+                    return slicePath;
+                }
+
+                Logger.Warning($"No x86_64 GameAssembly to generate from: {slicePath} doesn't exist and {GameAssemblyPath} can't provide one because {reason}. " +
+                    "Generating from the ARM64 GameAssembly, so most obfuscated method names will end in _PDM and won't match mods built on Windows");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to get the x86_64 GameAssembly slice, generating from the ARM64 GameAssembly: {ex}");
+            }
+            return null;
+        }
+#endif
 
         private static void OldFiles_Cleanup()
         {
